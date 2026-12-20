@@ -33,7 +33,7 @@ import (
 	"unicode/utf8"
 )
 
-const version = "0.1.1"
+const version = "0.1.2"
 
 // Result is the outcome of checking one target.
 type Result struct {
@@ -229,34 +229,159 @@ func readTargetsFile(path string) ([]string, error) {
 	return targets, scanner.Err()
 }
 
-// printText renders results as an aligned, human-readable table.
-func printText(w io.Writer, results []Result) {
-	width := 0
-	for _, r := range results {
-		if n := utf8.RuneCountInString(r.Target); n > width {
-			width = n
+// --- Terminal UI ---------------------------------------------------
+//
+// Decoration is strictly for interactive runs. The banner and colour
+// appear only when stdout is a terminal; piped output, --format json,
+// NO_COLOR and --no-banner all keep stdout plain and script-friendly.
+
+// bannerLines is the hand-drawn startup banner: figlet-style lettering
+// with a pulse trace in the tagline. Pure ASCII, no emoji.
+var bannerLines = []string{
+	"  _   _       __        __     _       _",
+	" | | | |_ __  \\ \\      / /__ _| |_ ___| |__",
+	" | | | | '_ \\  \\ \\ /\\ / / _` | __/ __| '_ \\",
+	" | |_| | |_) |  \\ V  V / (_| | || (__| | | |",
+	"  \\___/| .__/    \\_/\\_/ \\__,_|\\__\\___|_| |_|",
+	"       |_|   __/\\__  uptime checker v" + version,
+}
+
+// uiStyle controls the optional terminal decoration.
+type uiStyle struct {
+	color   bool // ANSI colour (TTY only, NO_COLOR unset)
+	unicode bool // ✓/✗ and box-drawing; otherwise ASCII fallback
+}
+
+// paint wraps text in an ANSI SGR code when colour is enabled.
+func (s uiStyle) paint(code, text string) string {
+	if !s.color {
+		return text
+	}
+	return "\x1b[" + code + "m" + text + "\x1b[0m"
+}
+
+// isTerminal reports whether w is a character device, i.e. an
+// interactive terminal rather than a pipe or a regular file. In
+// production w is os.Stdout.
+func isTerminal(w io.Writer) bool {
+	f, ok := w.(*os.File)
+	if !ok {
+		return false
+	}
+	fi, err := f.Stat()
+	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+}
+
+// noColorSet reports whether NO_COLOR is present in the environment
+// (any value, including empty, counts as set: https://no-color.org).
+func noColorSet() bool {
+	_, ok := os.LookupEnv("NO_COLOR")
+	return ok
+}
+
+// shouldShowBanner decides whether the startup banner is printed:
+// interactive text runs only, and never with --no-banner or NO_COLOR.
+func shouldShowBanner(isTTY bool, format string, noBanner, noColor bool) bool {
+	return isTTY && format != "json" && !noBanner && !noColor
+}
+
+// shouldUseColor decides whether ANSI colour is emitted.
+func shouldUseColor(isTTY bool, format string, noColor bool, term string) bool {
+	return isTTY && format != "json" && !noColor && term != "dumb"
+}
+
+// shouldUseUnicode decides whether ✓/✗ and box-drawing characters are
+// used; otherwise the table falls back to plain ASCII (+/x and ---).
+func shouldUseUnicode(isTTY bool, term string) bool {
+	return isTTY && term != "dumb"
+}
+
+// printBanner writes the startup banner followed by a blank line.
+func printBanner(w io.Writer, style uiStyle) {
+	fmt.Fprintln(w, style.paint("1", strings.Join(bannerLines, "\n")))
+	fmt.Fprintln(w)
+}
+
+// printText renders results as an aligned, human-readable table:
+//
+//	STATUS  TARGET                LATENCY  DETAIL
+//	──────  ───────────────────  ────────  ──────
+//	✓ UP    https://example.com    84.2ms  200 OK
+//	✗ DOWN  https://old.example 5000.0ms  context deadline exceeded
+//
+//	1/2 up
+//
+// With style.unicode off the symbols and separators fall back to
+// ASCII (+ UP / x DOWN, ---). The summary line keeps its historical
+// "N/M up" shape either way.
+func printText(w io.Writer, results []Result, style uiStyle) {
+	// Column widths: status fits "✓ UP"/"✗ DOWN" and its header,
+	// target and latency grow to the widest value present.
+	statusWidth := len("STATUS")
+	targetWidth := len("TARGET")
+	latencyWidth := len("LATENCY")
+	latencies := make([]string, len(results))
+	for i, r := range results {
+		if n := utf8.RuneCountInString(r.Target); n > targetWidth {
+			targetWidth = n
+		}
+		latencies[i] = fmt.Sprintf("%.1fms", r.LatencyMS)
+		if n := len(latencies[i]); n > latencyWidth {
+			latencyWidth = n
 		}
 	}
+	sep := "-"
+	if style.unicode {
+		sep = "─"
+	}
+	row := func(status, target, latency, detail string) string {
+		line := status + strings.Repeat(" ", statusWidth-utf8.RuneCountInString(status)) +
+			"  " + target + strings.Repeat(" ", targetWidth-utf8.RuneCountInString(target)) +
+			"  " + strings.Repeat(" ", latencyWidth-utf8.RuneCountInString(latency)) + latency +
+			"  " + detail
+		return strings.TrimRight(line, " ")
+	}
+	// Headers and separators are dimmed as a block; painting after
+	// alignment keeps escape codes out of the width maths.
+	fmt.Fprintln(w, style.paint("2", row("STATUS", "TARGET", "LATENCY", "DETAIL")))
+	fmt.Fprintln(w, style.paint("2", row(
+		strings.Repeat(sep, statusWidth),
+		strings.Repeat(sep, targetWidth),
+		strings.Repeat(sep, latencyWidth),
+		strings.Repeat(sep, len("DETAIL")),
+	)))
+
 	up := 0
-	for _, r := range results {
-		mark := "DOWN"
+	for i, r := range results {
+		mark, word, code := "✗", "DOWN", "31" // red
+		if !style.unicode {
+			mark = "x"
+		}
 		if r.Up {
-			mark = "UP  "
+			mark, word, code = "✓", "UP", "32" // green
+			if !style.unicode {
+				mark = "+"
+			}
 			up++
 		}
 		detail := r.Status
 		if r.Error != "" {
 			detail = r.Error
 		}
-		pad := strings.Repeat(" ", width-utf8.RuneCountInString(r.Target))
-		line := fmt.Sprintf("[%s] %s%s %8.1fms  %s", mark, r.Target, pad, r.LatencyMS, detail)
 		if r.TLSDays != nil {
-			line += fmt.Sprintf("  (TLS expires %s, %dd left)", r.TLSExpiry, *r.TLSDays)
+			detail += fmt.Sprintf("  (TLS expires %s, %dd left)", r.TLSExpiry, *r.TLSDays)
 			if *r.TLSDays < 14 {
-				line += "  <-- renew soon"
+				detail += style.paint("33", "  <-- renew soon") // yellow
 			}
 		}
-		fmt.Fprintln(w, line)
+		// Paint the status cell, then pad by its visible width.
+		status := mark + " " + word
+		line := style.paint(code, status) +
+			strings.Repeat(" ", statusWidth-utf8.RuneCountInString(status)) +
+			"  " + r.Target + strings.Repeat(" ", targetWidth-utf8.RuneCountInString(r.Target)) +
+			"  " + strings.Repeat(" ", latencyWidth-len(latencies[i])) + latencies[i] +
+			"  " + detail
+		fmt.Fprintln(w, strings.TrimRight(line, " "))
 	}
 	fmt.Fprintf(w, "\n%d/%d up\n", up, len(results))
 }
@@ -300,6 +425,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	watch := fs.Duration("watch", 0, "repeat checks at this interval (e.g. 30s)")
 	count := fs.Int("count", 0, "with --watch: stop after N rounds (0 = forever)")
 	slowest := fs.Bool("slowest", false, "sort results slowest first")
+	noBanner := fs.Bool("no-banner", false, "suppress the startup banner")
 	showVersion := fs.Bool("version", false, "print version and exit")
 	fs.Usage = func() {
 		fmt.Fprintln(stderr, "Usage: upwatch [flags] <target...>")
@@ -355,6 +481,26 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
+	// Decoration is decided once, from the real stdout: banner and
+	// colour only on an interactive terminal, never for JSON, pipes,
+	// NO_COLOR or --no-banner. On Windows, enable ANSI processing
+	// first; if the console is too old for it, fall back to plain
+	// ASCII instead of emitting escape codes it cannot render.
+	isTTY := isTerminal(stdout)
+	noColor := noColorSet()
+	term := os.Getenv("TERM")
+	style := uiStyle{
+		color:   shouldUseColor(isTTY, *format, noColor, term),
+		unicode: shouldUseUnicode(isTTY, term),
+	}
+	if isTTY && *format != "json" && term != "dumb" && !enableANSI(stdout) {
+		style.color = false
+		style.unicode = false
+	}
+	if shouldShowBanner(isTTY, *format, *noBanner, noColor) {
+		printBanner(stdout, style)
+	}
+
 	rounds := 1
 	if *watch > 0 {
 		rounds = *count // 0 means run until interrupted
@@ -371,7 +517,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 				fmt.Fprintln(stdout)
 			}
 			if *watch > 0 {
-				fmt.Fprintf(stdout, "--- %s ---\n", time.Now().Format("15:04:05"))
+				if style.unicode {
+					fmt.Fprintln(stdout, style.paint("2",
+						"── "+time.Now().Format("15:04:05")+" "+strings.Repeat("─", 24)))
+				} else {
+					fmt.Fprintf(stdout, "--- %s ---\n", time.Now().Format("15:04:05"))
+				}
 			}
 		}
 		results := checkAll(targets, *timeout, *workers)
@@ -381,7 +532,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		if *format == "json" {
 			_ = printJSON(stdout, results)
 		} else {
-			printText(stdout, results)
+			printText(stdout, results, style)
 		}
 		exitCode = 0
 		for _, r := range results {

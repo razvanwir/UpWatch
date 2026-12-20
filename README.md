@@ -39,15 +39,32 @@ upwatch --watch 30s --count 10 https://example.com
 upwatch --slowest --timeout 2s https://a.example https://b.example
 ```
 
-Example output:
+Example output (interactive terminal):
 
 ```
-[UP  ] https://example.com      84.2ms  200 OK  (TLS expires 2026-03-14, 71d left)
-[UP  ] db.internal:5432          3.1ms  connected
-[DOWN] https://old.example     5000.0ms  context deadline exceeded
+  _   _       __        __     _       _
+ | | | |_ __  \ \      / /__ _| |_ ___| |__
+ | | | | '_ \  \ \ /\ / / _` | __/ __| '_ \
+ | |_| | |_) |  \ V  V / (_| | || (__| | | |
+  \___/| .__/    \_/\_/ \__,_|\__\___|_| |_|
+       |_|   __/\__  uptime checker v0.1.2
+
+STATUS  TARGET                LATENCY  DETAIL
+──────  ───────────────────  ────────  ──────
+✓ UP    https://example.com    84.2ms  200 OK  (TLS expires 2026-03-14, 71d left)
+✓ UP    db.internal:5432        3.1ms  connected
+✗ DOWN  https://old.example  5000.0ms  context deadline exceeded
 
 2/3 up
 ```
+
+The banner and colour appear only on an interactive terminal. They
+are suppressed when output is piped, with `--format json`, with
+`--no-banner`, or when the `NO_COLOR` environment variable is set
+(which also disables colour, per [no-color.org](https://no-color.org)).
+Terminals without Unicode support (`TERM=dumb`, older Windows
+consoles) get an ASCII fallback table (`+ UP` / `x DOWN`, `---`
+separators) instead of `✓`/`✗` and box-drawing characters.
 
 ## How it decides "up"
 
@@ -85,6 +102,7 @@ upwatch --file targets.txt || notify-send "A service is down"
 | `--watch` | off | Repeat checks at this interval |
 | `--count` | `0` | With `--watch`, stop after N rounds |
 | `--slowest` | off | Sort results slowest first |
+| `--no-banner` | off | Suppress the startup banner |
 | `--version` | — | Print version |
 
 ## Development
