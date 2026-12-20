@@ -26,7 +26,7 @@ go build -o upwatch .
 # Check a website and a database port
 upwatch https://example.com db.internal:5432
 
-# Targets from a file (one per line, # for comments)
+# Targets from a file (one per line, # for comments, inline " # note" ok)
 upwatch --file targets.txt
 
 # JSON output for scripts and tickets
@@ -54,7 +54,8 @@ Example output:
 - **HTTP(S):** response status 200–399 after following redirects.
   For HTTPS it also reports the certificate expiry date and warns
   when fewer than 14 days remain.
-- **TCP (`host:port`):** a connection can be established.
+- **TCP (`host:port`):** a connection can be established. The port
+  must be numeric (1–65535); service names like `host:http` are rejected.
 
 Checks run concurrently (16 workers by default), results keep the
 order you gave them unless `--slowest` is set.

@@ -17,19 +17,23 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
-const version = "0.1.0"
+const version = "0.1.1"
 
 // Result is the outcome of checking one target.
 type Result struct {
@@ -44,14 +48,32 @@ type Result struct {
 }
 
 // classify decides whether a target is an HTTP(S) URL or a TCP host:port.
+// URL schemes are case-insensitive (HTTP:// is valid). TCP targets need a
+// non-empty host and a numeric port in 1-65535: a bare ":8080" would
+// otherwise silently dial localhost, and service names like "host:http"
+// are not accepted.
 func classify(target string) (kind string, err error) {
-	if strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://") {
+	lower := strings.ToLower(target)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		u, err := url.Parse(target)
+		if err != nil {
+			return "", fmt.Errorf("invalid URL %q: %v", target, err)
+		}
+		if u.Hostname() == "" {
+			return "", fmt.Errorf("invalid URL %q: missing host", target)
+		}
 		return "http", nil
 	}
 	if strings.Contains(target, "://") {
 		return "", fmt.Errorf("unsupported scheme in %q: use http:// or https://", target)
 	}
-	if _, _, err := net.SplitHostPort(target); err == nil {
+	if host, port, err := net.SplitHostPort(target); err == nil {
+		if host == "" {
+			return "", fmt.Errorf("cannot parse target %q: missing host", target)
+		}
+		if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+			return "", fmt.Errorf("cannot parse target %q: port must be a number in 1-65535", target)
+		}
 		return "tcp", nil
 	}
 	return "", fmt.Errorf("cannot parse target %q: use https://host or host:port", target)
@@ -105,17 +127,28 @@ func checkTCP(ctx context.Context, dialer *net.Dialer, target string) Result {
 	return res
 }
 
-// friendlyError trims Go's verbose network errors to the useful part.
+// friendlyError trims Go's verbose network errors to the useful part by
+// unwrapping url.Error / net.OpError / os.SyscallError layers, e.g.
+// `Get "http://…": dial tcp …: connect: connection refused` becomes
+// "connection refused" (the target is already shown in its own column).
 func friendlyError(err error) string {
-	msg := err.Error()
-	for _, prefix := range []string{"Get \"", "dial tcp "} {
-		if strings.HasPrefix(msg, prefix) {
-			if idx := strings.LastIndex(msg, ": "); idx > 0 {
-				return msg[idx+2:]
-			}
-		}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.Err != nil {
+		return friendlyError(urlErr.Err)
 	}
-	return msg
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) && dnsErr.Err != "" {
+		return dnsErr.Err
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Err != nil {
+		return friendlyError(opErr.Err)
+	}
+	var sysErr *os.SyscallError
+	if errors.As(err, &sysErr) && sysErr.Err != nil {
+		return friendlyError(sysErr.Err)
+	}
+	return err.Error()
 }
 
 // checkAll checks every target concurrently with a bounded worker pool
@@ -124,11 +157,16 @@ func checkAll(targets []string, timeout time.Duration, workers int) []Result {
 	if workers < 1 {
 		workers = 1
 	}
+	if workers > len(targets) {
+		workers = len(targets)
+	}
+	// Clone the default transport so proxy environment variables and
+	// dial defaults keep working; only tighten the TLS floor.
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 	client := &http.Client{
-		Timeout: timeout,
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
-		},
+		Timeout:   timeout,
+		Transport: transport,
 	}
 	dialer := &net.Dialer{Timeout: timeout}
 
@@ -136,10 +174,12 @@ func checkAll(targets []string, timeout time.Duration, workers int) []Result {
 	sem := make(chan struct{}, workers)
 	var wg sync.WaitGroup
 	for i, target := range targets {
+		// Acquire before spawning so a huge target list cannot create
+		// an unbounded number of goroutines waiting on the semaphore.
+		sem <- struct{}{}
 		wg.Add(1)
 		go func(i int, target string) {
 			defer wg.Done()
-			sem <- struct{}{}
 			defer func() { <-sem }()
 			ctx, cancel := context.WithTimeout(context.Background(), timeout)
 			defer cancel()
@@ -159,7 +199,9 @@ func checkAll(targets []string, timeout time.Duration, workers int) []Result {
 }
 
 // readTargetsFile loads targets from a file, one per line.
-// Blank lines and lines starting with # are ignored.
+// Blank lines and lines starting with # are ignored, as are trailing
+// " # comment" annotations. A UTF-8 BOM (common from Windows editors)
+// on the first line is stripped. Duplicate lines are kept as given.
 func readTargetsFile(path string) ([]string, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -168,8 +210,17 @@ func readTargetsFile(path string) ([]string, error) {
 	defer f.Close()
 	var targets []string
 	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
+		line = strings.TrimSpace(strings.TrimPrefix(line, "\ufeff"))
+		// Strip an inline comment; a "#" without preceding whitespace
+		// is part of the target (e.g. a URL fragment).
+		for _, sep := range []string{" #", "\t#"} {
+			if idx := strings.Index(line, sep); idx >= 0 {
+				line = strings.TrimSpace(line[:idx])
+			}
+		}
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
@@ -182,8 +233,8 @@ func readTargetsFile(path string) ([]string, error) {
 func printText(w io.Writer, results []Result) {
 	width := 0
 	for _, r := range results {
-		if len(r.Target) > width {
-			width = len(r.Target)
+		if n := utf8.RuneCountInString(r.Target); n > width {
+			width = n
 		}
 	}
 	up := 0
@@ -197,7 +248,8 @@ func printText(w io.Writer, results []Result) {
 		if r.Error != "" {
 			detail = r.Error
 		}
-		line := fmt.Sprintf("[%s] %-*s %8.1fms  %s", mark, width, r.Target, r.LatencyMS, detail)
+		pad := strings.Repeat(" ", width-utf8.RuneCountInString(r.Target))
+		line := fmt.Sprintf("[%s] %s%s %8.1fms  %s", mark, r.Target, pad, r.LatencyMS, detail)
 		if r.TLSDays != nil {
 			line += fmt.Sprintf("  (TLS expires %s, %dd left)", r.TLSExpiry, *r.TLSDays)
 			if *r.TLSDays < 14 {
@@ -255,6 +307,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
 		return 2
 	}
 	if *showVersion {
@@ -263,6 +318,26 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	if *format != "text" && *format != "json" {
 		fmt.Fprintf(stderr, "invalid --format %q (use text or json)\n", *format)
+		return 2
+	}
+	if *timeout <= 0 {
+		fmt.Fprintf(stderr, "invalid --timeout %s (must be > 0)\n", *timeout)
+		return 2
+	}
+	if *workers < 1 {
+		fmt.Fprintf(stderr, "invalid --workers %d (must be >= 1)\n", *workers)
+		return 2
+	}
+	if *watch < 0 {
+		fmt.Fprintf(stderr, "invalid --watch %s (must be >= 0)\n", *watch)
+		return 2
+	}
+	if *count < 0 {
+		fmt.Fprintf(stderr, "invalid --count %d (must be >= 0)\n", *count)
+		return 2
+	}
+	if *count > 0 && *watch == 0 {
+		fmt.Fprintln(stderr, "invalid --count without --watch (count only limits watch rounds)")
 		return 2
 	}
 
@@ -288,10 +363,16 @@ func run(args []string, stdout, stderr io.Writer) int {
 	for round := 0; rounds == 0 || round < rounds; round++ {
 		if round > 0 {
 			time.Sleep(*watch)
-			fmt.Fprintln(stdout)
 		}
-		if *watch > 0 {
-			fmt.Fprintf(stdout, "--- %s ---\n", time.Now().Format("15:04:05"))
+		// Round headers/separators are text-mode only: in JSON mode
+		// stdout must stay a clean stream of JSON objects.
+		if *format != "json" {
+			if round > 0 {
+				fmt.Fprintln(stdout)
+			}
+			if *watch > 0 {
+				fmt.Fprintf(stdout, "--- %s ---\n", time.Now().Format("15:04:05"))
+			}
 		}
 		results := checkAll(targets, *timeout, *workers)
 		if *slowest {
