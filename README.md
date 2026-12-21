@@ -43,6 +43,9 @@ upwatch --watch 30s --count 10 https://example.com
 
 # Slowest first, tighter timeout
 upwatch --slowest --timeout 2s https://a.example https://b.example
+
+# Ride out momentary blips: re-check a DOWN target up to 2 more times
+upwatch --retries 2 https://example.com
 ```
 
 Example output (interactive terminal):
@@ -53,7 +56,7 @@ Example output (interactive terminal):
  | | | | '_ \  \ \ /\ / / _` | __/ __| '_ \
  | |_| | |_) |  \ V  V / (_| | || (__| | | |
   \___/| .__/    \_/\_/ \__,_|\__\___|_| |_|
-       |_|   __/\__  uptime checker v0.1.2
+       |_|   __/\__  uptime checker v0.1.3
 
 STATUS  TARGET                LATENCY  DETAIL
 ──────  ───────────────────  ────────  ──────
@@ -83,6 +86,12 @@ separators) instead of `✓`/`✗` and box-drawing characters.
 Checks run concurrently (16 workers by default), results keep the
 order you gave them unless `--slowest` is set.
 
+With `--retries N` (default `0`, max `10`) a target that comes back
+DOWN is re-checked up to N more times, with a short pause between
+attempts, and only the final attempt decides the verdict — handy for
+riding out a momentary blip instead of paging on it. Each attempt
+gets its own fresh `--timeout`.
+
 ## Exit codes
 
 | Code | Meaning |
@@ -104,6 +113,7 @@ upwatch --file targets.txt || notify-send "A service is down"
 | `--file` | — | Read targets from file, one per line |
 | `--timeout` | `5s` | Per-target timeout |
 | `--workers` | `16` | Max concurrent checks |
+| `--retries` | `0` | Re-check a DOWN target this many times before the verdict (0–10) |
 | `--format` | `text` | `text` or `json` |
 | `--watch` | off | Repeat checks at this interval |
 | `--count` | `0` | With `--watch`, stop after N rounds |

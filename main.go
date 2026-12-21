@@ -8,6 +8,7 @@
 //	upwatch https://example.com db.internal:5432
 //	upwatch --file targets.txt --format json
 //	upwatch --watch 30s --count 10 https://example.com
+//	upwatch --retries 2 https://example.com
 //
 // Exit codes: 0 = everything up, 1 = something down, 2 = usage error.
 package main
@@ -33,7 +34,16 @@ import (
 	"unicode/utf8"
 )
 
-const version = "0.1.2"
+const version = "0.1.3"
+
+// maxRetries caps --retries so a typo cannot turn one check round
+// into an unbounded hammering of a target that is already down.
+const maxRetries = 10
+
+// retryDelay is the pause between a failed check and its retry:
+// long enough to ride out a momentary blip, short enough not to
+// stall a round.
+const retryDelay = 250 * time.Millisecond
 
 // Result is the outcome of checking one target.
 type Result struct {
@@ -154,6 +164,19 @@ func friendlyError(err error) string {
 // checkAll checks every target concurrently with a bounded worker pool
 // and returns results in the original target order.
 func checkAll(targets []string, timeout time.Duration, workers int) []Result {
+	return checkAllWithRetries(targets, timeout, workers, 0, retryDelay)
+}
+
+// checkAllWithRetries is checkAll plus retries: a target that comes
+// back DOWN is re-checked up to retries more times, pausing delay
+// between attempts, and only the final attempt decides the verdict.
+// Each attempt gets its own fresh timeout. Unparseable targets are
+// not retried — they will not become parseable. A negative retries
+// behaves as 0; the flag layer enforces the 0..maxRetries range.
+func checkAllWithRetries(targets []string, timeout time.Duration, workers, retries int, delay time.Duration) []Result {
+	if retries < 0 {
+		retries = 0
+	}
 	if workers < 1 {
 		workers = 1
 	}
@@ -181,16 +204,25 @@ func checkAll(targets []string, timeout time.Duration, workers int) []Result {
 		go func(i int, target string) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			ctx, cancel := context.WithTimeout(context.Background(), timeout)
-			defer cancel()
 			kind, err := classify(target)
-			switch {
-			case err != nil:
+			if err != nil {
 				results[i] = Result{Target: target, Error: err.Error()}
-			case kind == "http":
-				results[i] = checkHTTP(ctx, client, target)
-			default:
-				results[i] = checkTCP(ctx, dialer, target)
+				return
+			}
+			for attempt := 0; ; attempt++ {
+				ctx, cancel := context.WithTimeout(context.Background(), timeout)
+				if kind == "http" {
+					results[i] = checkHTTP(ctx, client, target)
+				} else {
+					results[i] = checkTCP(ctx, dialer, target)
+				}
+				cancel()
+				if results[i].Up || attempt >= retries {
+					return
+				}
+				if delay > 0 {
+					time.Sleep(delay)
+				}
 			}
 		}(i, target)
 	}
@@ -421,6 +453,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	file := fs.String("file", "", "read targets from file (one per line)")
 	timeout := fs.Duration("timeout", 5*time.Second, "per-target timeout")
 	workers := fs.Int("workers", 16, "max concurrent checks")
+	retries := fs.Int("retries", 0, "re-check a DOWN target this many times before the verdict (0-10)")
 	format := fs.String("format", "text", "output format: text or json")
 	watch := fs.Duration("watch", 0, "repeat checks at this interval (e.g. 30s)")
 	count := fs.Int("count", 0, "with --watch: stop after N rounds (0 = forever)")
@@ -452,6 +485,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	if *workers < 1 {
 		fmt.Fprintf(stderr, "invalid --workers %d (must be >= 1)\n", *workers)
+		return 2
+	}
+	if *retries < 0 || *retries > maxRetries {
+		fmt.Fprintf(stderr, "invalid --retries %d (must be between 0 and %d)\n", *retries, maxRetries)
 		return 2
 	}
 	if *watch < 0 {
@@ -525,7 +562,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 				}
 			}
 		}
-		results := checkAll(targets, *timeout, *workers)
+		results := checkAllWithRetries(targets, *timeout, *workers, *retries, retryDelay)
 		if *slowest {
 			results = sortByLatency(results)
 		}

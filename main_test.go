@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -206,6 +207,9 @@ func TestRunFlagValidation(t *testing.T) {
 		{"--count", "-1", "127.0.0.1:1"},
 		{"--count", "3", "127.0.0.1:1"}, // count without watch
 		{"--slowest=-1", "127.0.0.1:1"},
+		{"--retries", "-1", "127.0.0.1:1"},
+		{"--retries", "11", "127.0.0.1:1"}, // above maxRetries (10)
+		{"--retries", "abc", "127.0.0.1:1"},
 	}
 	for _, args := range cases {
 		var out, errBuf bytes.Buffer
@@ -285,5 +289,77 @@ func TestCheckAllHugeWorkersAndFriendlyError(t *testing.T) {
 	if !strings.Contains(results[0].Error, "connection refused") ||
 		strings.Contains(results[0].Error, "dial tcp") {
 		t.Errorf("error = %q, want trimmed %q", results[0].Error, "connection refused")
+	}
+}
+
+// flakyServer fails the first failFirst requests with 500, then
+// answers 200. hits counts every request it received.
+func flakyServer(t *testing.T, failFirst int32) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hits.Add(1) <= failFirst {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &hits
+}
+
+func TestRetriesFlakyTargetRecovers(t *testing.T) {
+	// Down on the first attempt, up on the retry: verdict is UP.
+	srv, hits := flakyServer(t, 1)
+	results := checkAllWithRetries([]string{srv.URL}, 2*time.Second, 4, 1, time.Millisecond)
+	if len(results) != 1 || !results[0].Up {
+		t.Fatalf("flaky target with --retries 1 should be up, got %+v", results)
+	}
+	if got := hits.Load(); got != 2 {
+		t.Errorf("server hits = %d, want 2 (initial + 1 retry)", got)
+	}
+
+	// Same flakiness without retries stays DOWN after one attempt.
+	srv2, hits2 := flakyServer(t, 1)
+	results = checkAllWithRetries([]string{srv2.URL}, 2*time.Second, 4, 0, time.Millisecond)
+	if results[0].Up {
+		t.Errorf("flaky target without retries should be down, got %+v", results[0])
+	}
+	if got := hits2.Load(); got != 1 {
+		t.Errorf("server hits = %d, want 1 (no retries)", got)
+	}
+}
+
+func TestRetriesExhaustedStaysDown(t *testing.T) {
+	srv, hits := flakyServer(t, 100) // never recovers
+	results := checkAllWithRetries([]string{srv.URL}, 2*time.Second, 4, 2, time.Millisecond)
+	if results[0].Up {
+		t.Errorf("always-down target should stay down, got %+v", results[0])
+	}
+	if got := hits.Load(); got != 3 {
+		t.Errorf("server hits = %d, want 3 (initial + 2 retries)", got)
+	}
+}
+
+func TestRetriesNotSpentOnUpTarget(t *testing.T) {
+	srv, hits := flakyServer(t, 0) // up from the start
+	results := checkAllWithRetries([]string{srv.URL}, 2*time.Second, 4, 3, time.Millisecond)
+	if !results[0].Up {
+		t.Fatalf("healthy target should be up, got %+v", results[0])
+	}
+	if got := hits.Load(); got != 1 {
+		t.Errorf("server hits = %d, want 1 (no retry needed)", got)
+	}
+}
+
+func TestRunRetriesFlagRecoversFlakyTarget(t *testing.T) {
+	srv, hits := flakyServer(t, 1)
+	var out, errBuf bytes.Buffer
+	if code := run([]string{"--retries", "2", srv.URL}, &out, &errBuf); code != 0 {
+		t.Errorf("flaky target with --retries 2: exit %d, want 0 (stdout: %s, stderr: %s)",
+			code, out.String(), errBuf.String())
+	}
+	if got := hits.Load(); got != 2 {
+		t.Errorf("server hits = %d, want 2 (initial + 1 retry)", got)
 	}
 }
