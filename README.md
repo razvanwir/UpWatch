@@ -1,4 +1,10 @@
+<p align="center"><img src="docs/banner.svg" alt="UpWatch" width="100%"></p>
+
 # UpWatch
+
+> Concurrent uptime checker for HTTP(S) endpoints and TCP services, written in Go.
+
+![stack](https://img.shields.io/badge/go-0a0f0d?style=flat-square&logo=go&logoColor=ff5c5c) ![license](https://img.shields.io/badge/license-MIT-0a0f0d?style=flat-square) ![tests](https://github.com/razvanwir/UpWatch/actions/workflows/tests.yml/badge.svg?style=flat-square)
 
 Concurrent uptime checker for HTTP(S) endpoints and TCP services,
 written in Go. One command tells you which services are up, how slow
