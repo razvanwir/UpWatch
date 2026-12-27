@@ -34,7 +34,7 @@ import (
 	"unicode/utf8"
 )
 
-const version = "0.1.3"
+const version = "0.2.0"
 
 // maxRetries caps --retries so a typo cannot turn one check round
 // into an unbounded hammering of a target that is already down.
@@ -161,6 +161,30 @@ func friendlyError(err error) string {
 	return err.Error()
 }
 
+// sharedTransport is built once and reused by every check round.
+// A fresh transport per round (the old behaviour) threw away the
+// keep-alive connection pool each time, so --watch paid a new
+// TCP+TLS handshake for every target on every round.
+var (
+	sharedTransport     *http.Transport
+	sharedTransportOnce sync.Once
+)
+
+func httpTransport() *http.Transport {
+	sharedTransportOnce.Do(func() {
+		// Clone the default transport so proxy environment
+		// variables and dial defaults keep working; only tighten
+		// the TLS floor and widen the per-host idle pool (the
+		// default of 2 starves reuse when many targets share a
+		// host and are checked concurrently).
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+		transport.MaxIdleConnsPerHost = 32
+		sharedTransport = transport
+	})
+	return sharedTransport
+}
+
 // checkAll checks every target concurrently with a bounded worker pool
 // and returns results in the original target order.
 func checkAll(targets []string, timeout time.Duration, workers int) []Result {
@@ -183,13 +207,9 @@ func checkAllWithRetries(targets []string, timeout time.Duration, workers, retri
 	if workers > len(targets) {
 		workers = len(targets)
 	}
-	// Clone the default transport so proxy environment variables and
-	// dial defaults keep working; only tighten the TLS floor.
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 	client := &http.Client{
 		Timeout:   timeout,
-		Transport: transport,
+		Transport: httpTransport(),
 	}
 	dialer := &net.Dialer{Timeout: timeout}
 
@@ -347,6 +367,17 @@ func printBanner(w io.Writer, style uiStyle) {
 // ASCII (+ UP / x DOWN, ---). The summary line keeps its historical
 // "N/M up" shape either way.
 func printText(w io.Writer, results []Result, style uiStyle) {
+	printTextMode(w, results, style, false)
+}
+
+// printTextQuiet is printText for --quiet: only DOWN rows plus the
+// "N/M up" summary. Everything up is a single summary line, which
+// is what a cron job or a watch round actually needs to show.
+func printTextQuiet(w io.Writer, results []Result, style uiStyle) {
+	printTextMode(w, results, style, true)
+}
+
+func printTextMode(w io.Writer, results []Result, style uiStyle, quiet bool) {
 	// Column widths: status fits "✓ UP"/"✗ DOWN" and its header,
 	// target and latency grow to the widest value present.
 	statusWidth := len("STATUS")
@@ -373,18 +404,30 @@ func printText(w io.Writer, results []Result, style uiStyle) {
 			"  " + detail
 		return strings.TrimRight(line, " ")
 	}
-	// Headers and separators are dimmed as a block; painting after
-	// alignment keeps escape codes out of the width maths.
-	fmt.Fprintln(w, style.paint("2", row("STATUS", "TARGET", "LATENCY", "DETAIL")))
-	fmt.Fprintln(w, style.paint("2", row(
-		strings.Repeat(sep, statusWidth),
-		strings.Repeat(sep, targetWidth),
-		strings.Repeat(sep, latencyWidth),
-		strings.Repeat(sep, len("DETAIL")),
-	)))
-
 	up := 0
+	for _, r := range results {
+		if r.Up {
+			up++
+		}
+	}
+	// In quiet mode with nothing down there is no table at all,
+	// just the summary line below.
+	if !quiet || up < len(results) {
+		// Headers and separators are dimmed as a block; painting
+		// after alignment keeps escape codes out of the width maths.
+		fmt.Fprintln(w, style.paint("2", row("STATUS", "TARGET", "LATENCY", "DETAIL")))
+		fmt.Fprintln(w, style.paint("2", row(
+			strings.Repeat(sep, statusWidth),
+			strings.Repeat(sep, targetWidth),
+			strings.Repeat(sep, latencyWidth),
+			strings.Repeat(sep, len("DETAIL")),
+		)))
+	}
+
 	for i, r := range results {
+		if quiet && r.Up {
+			continue
+		}
 		mark, word, code := "✗", "DOWN", "31" // red
 		if !style.unicode {
 			mark = "x"
@@ -394,7 +437,6 @@ func printText(w io.Writer, results []Result, style uiStyle) {
 			if !style.unicode {
 				mark = "+"
 			}
-			up++
 		}
 		detail := r.Status
 		if r.Error != "" {
@@ -415,7 +457,11 @@ func printText(w io.Writer, results []Result, style uiStyle) {
 			"  " + detail
 		fmt.Fprintln(w, strings.TrimRight(line, " "))
 	}
-	fmt.Fprintf(w, "\n%d/%d up\n", up, len(results))
+	if quiet && up == len(results) {
+		fmt.Fprintf(w, "%d/%d up\n", up, len(results))
+	} else {
+		fmt.Fprintf(w, "\n%d/%d up\n", up, len(results))
+	}
 }
 
 // printJSON renders results as indented JSON.
@@ -459,6 +505,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	count := fs.Int("count", 0, "with --watch: stop after N rounds (0 = forever)")
 	slowest := fs.Bool("slowest", false, "sort results slowest first")
 	noBanner := fs.Bool("no-banner", false, "suppress the startup banner")
+	quiet := fs.Bool("quiet", false, "print only DOWN targets and the summary (text format; JSON is unaffected)")
 	showVersion := fs.Bool("version", false, "print version and exit")
 	fs.Usage = func() {
 		fmt.Fprintln(stderr, "Usage: upwatch [flags] <target...>")
@@ -534,7 +581,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		style.color = false
 		style.unicode = false
 	}
-	if shouldShowBanner(isTTY, *format, *noBanner, noColor) {
+	if !*quiet && shouldShowBanner(isTTY, *format, *noBanner, noColor) {
 		printBanner(stdout, style)
 	}
 
@@ -549,7 +596,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		// Round headers/separators are text-mode only: in JSON mode
 		// stdout must stay a clean stream of JSON objects.
-		if *format != "json" {
+		if *format != "json" && !*quiet {
 			if round > 0 {
 				fmt.Fprintln(stdout)
 			}
@@ -568,6 +615,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		if *format == "json" {
 			_ = printJSON(stdout, results)
+		} else if *quiet {
+			printTextQuiet(stdout, results, style)
 		} else {
 			printText(stdout, results, style)
 		}

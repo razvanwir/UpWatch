@@ -363,3 +363,65 @@ func TestRunRetriesFlagRecoversFlakyTarget(t *testing.T) {
 		t.Errorf("server hits = %d, want 2 (initial + 1 retry)", got)
 	}
 }
+
+func TestPrintTextQuietOnlyDownRows(t *testing.T) {
+	results := []Result{
+		{Target: "https://a.example", Kind: "http", Up: true, Status: "200 OK", LatencyMS: 10},
+		{Target: "https://b.example", Kind: "http", Up: false, LatencyMS: 5000, Error: "connection refused"},
+	}
+	var buf bytes.Buffer
+	printTextQuiet(&buf, results, uiStyle{})
+	out := buf.String()
+	if strings.Contains(out, "a.example") {
+		t.Errorf("quiet output shows an UP target:\n%s", out)
+	}
+	if !strings.Contains(out, "b.example") || !strings.Contains(out, "1/2 up") {
+		t.Errorf("quiet output missing DOWN row or summary:\n%s", out)
+	}
+}
+
+func TestPrintTextQuietAllUpIsOneLine(t *testing.T) {
+	results := []Result{
+		{Target: "https://a.example", Kind: "http", Up: true, Status: "200 OK", LatencyMS: 10},
+		{Target: "db.example:5432", Kind: "tcp", Up: true, Status: "connected", LatencyMS: 3},
+	}
+	var buf bytes.Buffer
+	printTextQuiet(&buf, results, uiStyle{})
+	if got := buf.String(); got != "2/2 up\n" {
+		t.Errorf("quiet all-up output = %q, want %q", got, "2/2 up\n")
+	}
+}
+
+func TestRunQuietFlag(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	var out, errBuf bytes.Buffer
+	code := run([]string{"--quiet", srv.URL, "127.0.0.1:1"}, &out, &errBuf)
+	if code != 1 {
+		t.Errorf("exit = %d, want 1 (one target down)", code)
+	}
+	if strings.Contains(out.String(), srv.URL) {
+		t.Errorf("quiet run shows the UP target:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "127.0.0.1:1") ||
+		!strings.Contains(out.String(), "1/2 up") {
+		t.Errorf("quiet run missing DOWN row or summary:\n%s", out.String())
+	}
+}
+
+func TestHTTPTransportIsShared(t *testing.T) {
+	// One transport for every round, so watch mode reuses the
+	// keep-alive pool instead of re-handshaking every target.
+	if httpTransport() != httpTransport() {
+		t.Error("httpTransport() returned different transports")
+	}
+	if got := httpTransport().MaxIdleConnsPerHost; got != 32 {
+		t.Errorf("MaxIdleConnsPerHost = %d, want 32", got)
+	}
+	if httpTransport().TLSClientConfig == nil ||
+		httpTransport().TLSClientConfig.MinVersion == 0 {
+		t.Error("shared transport lost its TLS floor")
+	}
+}

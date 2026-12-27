@@ -46,6 +46,9 @@ upwatch --slowest --timeout 2s https://a.example https://b.example
 
 # Ride out momentary blips: re-check a DOWN target up to 2 more times
 upwatch --retries 2 https://example.com
+
+# Quiet: only DOWN targets and the summary (cron/watch friendly)
+upwatch --quiet --file targets.txt
 ```
 
 Example output (interactive terminal):
@@ -56,7 +59,7 @@ Example output (interactive terminal):
  | | | | '_ \  \ \ /\ / / _` | __/ __| '_ \
  | |_| | |_) |  \ V  V / (_| | || (__| | | |
   \___/| .__/    \_/\_/ \__,_|\__\___|_| |_|
-       |_|   __/\__  uptime checker v0.1.3
+       |_|   __/\__  uptime checker v0.2.0
 
 STATUS  TARGET                LATENCY  DETAIL
 ──────  ───────────────────  ────────  ──────
@@ -84,7 +87,14 @@ separators) instead of `✓`/`✗` and box-drawing characters.
   must be numeric (1–65535); service names like `host:http` are rejected.
 
 Checks run concurrently (16 workers by default), results keep the
-order you gave them unless `--slowest` is set.
+order you gave them unless `--slowest` is set. HTTP connections are
+kept alive and reused across watch rounds, so `--watch` does not pay
+a fresh TCP+TLS handshake for every target on every round.
+
+With `--quiet`, text output shows only the DOWN targets plus the
+`N/M up` summary (everything up is a single line), and the banner and
+watch round headers are suppressed. JSON output is unaffected, and
+the exit code still says whether anything is down.
 
 With `--retries N` (default `0`, max `10`) a target that comes back
 DOWN is re-checked up to N more times, with a short pause between
@@ -119,6 +129,7 @@ upwatch --file targets.txt || notify-send "A service is down"
 | `--count` | `0` | With `--watch`, stop after N rounds |
 | `--slowest` | off | Sort results slowest first |
 | `--no-banner` | off | Suppress the startup banner |
+| `--quiet` | off | Print only DOWN targets and the summary (text format) |
 | `--version` | — | Print version |
 
 ## Development
