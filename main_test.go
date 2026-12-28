@@ -425,3 +425,46 @@ func TestHTTPTransportIsShared(t *testing.T) {
 		t.Error("shared transport lost its TLS floor")
 	}
 }
+
+func TestReorderArgs(t *testing.T) {
+	cases := []struct {
+		in   []string
+		want []string
+	}{
+		{[]string{"https://example.com", "--format", "json"},
+			[]string{"--format", "json", "--", "https://example.com"}},
+		{[]string{"--format=json", "https://example.com", "--quiet"},
+			[]string{"--format=json", "--quiet", "--", "https://example.com"}},
+		{[]string{"--", "--format"},
+			[]string{"--", "--format"}},
+		{[]string{"--timeout", "-1s", "https://example.com"},
+			[]string{"--timeout", "-1s", "--", "https://example.com"}},
+		{[]string{"--quiet"},
+			[]string{"--quiet"}},
+	}
+	for _, c := range cases {
+		got := reorderArgs(c.in)
+		if len(got) != len(c.want) {
+			t.Fatalf("reorderArgs(%v) = %v, want %v", c.in, got, c.want)
+		}
+		for i := range got {
+			if got[i] != c.want[i] {
+				t.Fatalf("reorderArgs(%v) = %v, want %v", c.in, got, c.want)
+			}
+		}
+	}
+}
+
+func TestRunFlagsAfterTarget(t *testing.T) {
+	var stdout, stderr strings.Builder
+	// 127.0.0.1:1 refuses instantly; the point is --format applies
+	// instead of becoming a DOWN target.
+	code := run([]string{"127.0.0.1:1", "--format", "json"},
+		&stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("exit = %d, want 1 (stderr: %s)", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), `"total": 1`) {
+		t.Fatalf("expected one JSON result, got: %s", stdout.String())
+	}
+}

@@ -5,7 +5,7 @@
 //
 // Usage:
 //
-//	upwatch https://example.com db.internal:5432
+//	upwatch https://example.com db.lab.example:5432
 //	upwatch --file targets.txt --format json
 //	upwatch --watch 30s --count 10 https://example.com
 //	upwatch --retries 2 https://example.com
@@ -34,7 +34,7 @@ import (
 	"unicode/utf8"
 )
 
-const version = "0.2.0"
+const version = "0.2.1"
 
 // maxRetries caps --retries so a typo cannot turn one check round
 // into an unbounded hammering of a target that is already down.
@@ -108,7 +108,7 @@ func checkHTTP(ctx context.Context, client *http.Client, target string) Result {
 		return res
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 256<<10))
 
 	res.Status = resp.Status
 	res.Up = resp.StatusCode >= 200 && resp.StatusCode < 400
@@ -493,6 +493,45 @@ func sortByLatency(results []Result) []Result {
 	return sorted
 }
 
+// reorderArgs moves flags before positional targets. Go's flag
+// package stops parsing at the first non-flag argument, so without
+// this `upwatch https://example.com --format json` treated
+// "--format" and "json" as targets and reported them DOWN instead
+// of applying the flag. Known value-flags consume the next argument
+// even if it starts with "-"; "--" ends flag handling; unknown
+// flags are passed through so the flag package reports them.
+func reorderArgs(args []string) []string {
+	valueFlags := map[string]bool{
+		"file": true, "timeout": true, "workers": true,
+		"retries": true, "format": true, "watch": true,
+		"count": true,
+	}
+	var flags, targets []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			targets = append(targets, args[i+1:]...)
+			break
+		}
+		if len(arg) > 1 && arg[0] == '-' && arg != "-" {
+			flags = append(flags, arg)
+			name := strings.TrimLeft(arg, "-")
+			if eq := strings.IndexByte(name, '='); eq >= 0 {
+				name = name[:eq]
+			} else if valueFlags[name] && i+1 < len(args) {
+				i++
+				flags = append(flags, args[i])
+			}
+			continue
+		}
+		targets = append(targets, arg)
+	}
+	if len(targets) == 0 {
+		return flags
+	}
+	return append(append(flags, "--"), targets...)
+}
+
 func run(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("upwatch", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -512,7 +551,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "Targets: https://host/path  or  host:port")
 		fs.PrintDefaults()
 	}
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(reorderArgs(args)); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}

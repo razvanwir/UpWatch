@@ -4,15 +4,16 @@
 
 > Concurrent uptime checker for HTTP(S) endpoints and TCP services, written in Go.
 
-![stack](https://img.shields.io/badge/go-0a0f0d?style=flat-square&logo=go&logoColor=ff5c5c) ![license](https://img.shields.io/badge/license-MIT-0a0f0d?style=flat-square) ![tests](https://github.com/razvanwir/UpWatch/actions/workflows/tests.yml/badge.svg?style=flat-square)
+![stack](https://img.shields.io/badge/go-0a0f0d?style=flat-square&logo=go&logoColor=ff5c5c) ![license](https://img.shields.io/badge/license-MIT-0a0f0d?style=flat-square)
 
-Concurrent uptime checker for HTTP(S) endpoints and TCP services,
-written in Go. One command tells you which services are up, how slow
+One command tells you which services are up, how slow
 they are, and whether a TLS certificate is about to expire — built
 for L1 support work, where "is it down for everyone or just me?" is a
 daily question.
 
 ## Install
+
+Needs Go 1.22 or newer to build.
 
 ```bash
 go install github.com/razvanwir/UpWatch@latest
@@ -30,7 +31,7 @@ go build -o upwatch .
 
 ```bash
 # Check a website and a database port
-upwatch https://example.com db.internal:5432
+upwatch https://example.com db.lab.example:5432
 
 # Targets from a file (one per line, # for comments, inline " # note" ok)
 upwatch --file targets.txt
@@ -49,6 +50,9 @@ upwatch --retries 2 https://example.com
 
 # Quiet: only DOWN targets and the summary (cron/watch friendly)
 upwatch --quiet --file targets.txt
+
+# Flags may also come after the targets
+upwatch https://example.com --format json
 ```
 
 Example output (interactive terminal):
@@ -59,12 +63,12 @@ Example output (interactive terminal):
  | | | | '_ \  \ \ /\ / / _` | __/ __| '_ \
  | |_| | |_) |  \ V  V / (_| | || (__| | | |
   \___/| .__/    \_/\_/ \__,_|\__\___|_| |_|
-       |_|   __/\__  uptime checker v0.2.0
+       |_|   __/\__  uptime checker v0.2.1
 
 STATUS  TARGET                LATENCY  DETAIL
 ──────  ───────────────────  ────────  ──────
-✓ UP    https://example.com    84.2ms  200 OK  (TLS expires 2026-03-14, 71d left)
-✓ UP    db.internal:5432        3.1ms  connected
+✓ UP    https://example.com    84.2ms  200 OK  (TLS expires 2027-03-14, 71d left)
+✓ UP    db.lab.example:5432        3.1ms  connected
 ✗ DOWN  https://old.example  5000.0ms  context deadline exceeded
 
 2/3 up
@@ -142,6 +146,18 @@ go test ./... -v
 Tests use local `httptest` servers and TCP listeners only — no
 external network needed.
 
+## Limits
+
+- HTTP checks send a real `GET` and follow redirects; a service
+  that only answers `HEAD`, or needs auth, can report DOWN/401
+  while it is running. 200–399 counts as up, everything else down.
+- `--watch` sleeps the interval between rounds, so the period is
+  interval + check time, not a fixed schedule.
+- Targets are checked as given: duplicate lines are checked twice,
+  and a target file is read once at startup.
+- Verified on Linux; Windows console handling (ANSI/Unicode
+  fallback) is unit-tested but not yet run on a live Windows host.
+
 ## License
 
-MIT
+MIT — see [LICENSE](LICENSE)
