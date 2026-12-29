@@ -63,7 +63,7 @@ Example output (interactive terminal):
  | | | | '_ \  \ \ /\ / / _` | __/ __| '_ \
  | |_| | |_) |  \ V  V / (_| | || (__| | | |
   \___/| .__/    \_/\_/ \__,_|\__\___|_| |_|
-       |_|   __/\__  uptime checker v0.2.1
+       |_|   __/\__  uptime checker v0.3.0
 
 STATUS  TARGET                LATENCY  DETAIL
 ──────  ───────────────────  ────────  ──────
@@ -128,6 +128,7 @@ upwatch --file targets.txt || notify-send "A service is down"
 | `--timeout` | `5s` | Per-target timeout |
 | `--workers` | `16` | Max concurrent checks |
 | `--retries` | `0` | Re-check a DOWN target this many times before the verdict (0–10) |
+| `--head` | off | Use `HEAD` instead of `GET` for HTTP(S) checks, for services that only answer `HEAD` or reject `GET` (TCP targets unaffected) |
 | `--format` | `text` | `text` or `json` |
 | `--watch` | off | Repeat checks at this interval |
 | `--count` | `0` | With `--watch`, stop after N rounds |
@@ -148,9 +149,11 @@ external network needed.
 
 ## Limits
 
-- HTTP checks send a real `GET` and follow redirects; a service
-  that only answers `HEAD`, or needs auth, can report DOWN/401
-  while it is running. 200–399 counts as up, everything else down.
+- HTTP checks send a real `GET` by default and follow redirects;
+  `--head` switches them to `HEAD`. A service that needs auth can
+  still report DOWN/401 while it is running, and some servers
+  reject `HEAD` (405) while answering `GET` fine. 200–399 counts
+  as up, everything else down.
 - `--watch` sleeps the interval between rounds, so the period is
   interval + check time, not a fixed schedule.
 - Targets are checked as given: duplicate lines are checked twice,

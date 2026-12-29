@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -311,7 +312,7 @@ func flakyServer(t *testing.T, failFirst int32) (*httptest.Server, *atomic.Int32
 func TestRetriesFlakyTargetRecovers(t *testing.T) {
 	// Down on the first attempt, up on the retry: verdict is UP.
 	srv, hits := flakyServer(t, 1)
-	results := checkAllWithRetries([]string{srv.URL}, 2*time.Second, 4, 1, time.Millisecond)
+	results := checkAllWithRetries([]string{srv.URL}, 2*time.Second, 4, 1, time.Millisecond, false)
 	if len(results) != 1 || !results[0].Up {
 		t.Fatalf("flaky target with --retries 1 should be up, got %+v", results)
 	}
@@ -321,7 +322,7 @@ func TestRetriesFlakyTargetRecovers(t *testing.T) {
 
 	// Same flakiness without retries stays DOWN after one attempt.
 	srv2, hits2 := flakyServer(t, 1)
-	results = checkAllWithRetries([]string{srv2.URL}, 2*time.Second, 4, 0, time.Millisecond)
+	results = checkAllWithRetries([]string{srv2.URL}, 2*time.Second, 4, 0, time.Millisecond, false)
 	if results[0].Up {
 		t.Errorf("flaky target without retries should be down, got %+v", results[0])
 	}
@@ -332,7 +333,7 @@ func TestRetriesFlakyTargetRecovers(t *testing.T) {
 
 func TestRetriesExhaustedStaysDown(t *testing.T) {
 	srv, hits := flakyServer(t, 100) // never recovers
-	results := checkAllWithRetries([]string{srv.URL}, 2*time.Second, 4, 2, time.Millisecond)
+	results := checkAllWithRetries([]string{srv.URL}, 2*time.Second, 4, 2, time.Millisecond, false)
 	if results[0].Up {
 		t.Errorf("always-down target should stay down, got %+v", results[0])
 	}
@@ -343,7 +344,7 @@ func TestRetriesExhaustedStaysDown(t *testing.T) {
 
 func TestRetriesNotSpentOnUpTarget(t *testing.T) {
 	srv, hits := flakyServer(t, 0) // up from the start
-	results := checkAllWithRetries([]string{srv.URL}, 2*time.Second, 4, 3, time.Millisecond)
+	results := checkAllWithRetries([]string{srv.URL}, 2*time.Second, 4, 3, time.Millisecond, false)
 	if !results[0].Up {
 		t.Fatalf("healthy target should be up, got %+v", results[0])
 	}
@@ -466,5 +467,173 @@ func TestRunFlagsAfterTarget(t *testing.T) {
 	}
 	if !strings.Contains(stdout.String(), `"total": 1`) {
 		t.Fatalf("expected one JSON result, got: %s", stdout.String())
+	}
+}
+
+// methodServer records the HTTP methods it receives and answers by
+// method: HEAD gets headStatus, GET gets getStatus. The delay makes
+// the reported latency measurably non-zero.
+func methodServer(t *testing.T, headStatus, getStatus int, delay time.Duration) (*httptest.Server, func() []string) {
+	t.Helper()
+	var mu sync.Mutex
+	var methods []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		methods = append(methods, r.Method)
+		mu.Unlock()
+		if delay > 0 {
+			time.Sleep(delay)
+		}
+		if r.Method == http.MethodHead {
+			w.WriteHeader(headStatus)
+			return
+		}
+		w.WriteHeader(getStatus)
+		fmt.Fprintln(w, "body")
+	}))
+	t.Cleanup(srv.Close)
+	return srv, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), methods...)
+	}
+}
+
+func TestHeadFlagSendsHeadAndReportsUp(t *testing.T) {
+	// The service this flag exists for: 401 on GET, fine on HEAD.
+	srv, methods := methodServer(t, http.StatusOK, http.StatusUnauthorized, 20*time.Millisecond)
+
+	// Default is still GET, and the 401 counts as DOWN.
+	results := checkAll([]string{srv.URL}, 2*time.Second, 4)
+	if results[0].Up || !strings.Contains(results[0].Status, "401") {
+		t.Fatalf("GET against 401 service should be down, got %+v", results[0])
+	}
+	if got := methods(); len(got) != 1 || got[0] != http.MethodGet {
+		t.Fatalf("default check sent %v, want [GET]", got)
+	}
+
+	// With head set the server sees HEAD, and status/latency are
+	// reported exactly as for GET.
+	results = checkAllWithRetries([]string{srv.URL}, 2*time.Second, 4, 0, time.Millisecond, true)
+	if !results[0].Up || !strings.Contains(results[0].Status, "200") {
+		t.Fatalf("HEAD check should be up with 200, got %+v", results[0])
+	}
+	if results[0].LatencyMS < 10 {
+		t.Errorf("latency = %.1fms, want >= 10ms (server delays 20ms)", results[0].LatencyMS)
+	}
+	if got := methods(); len(got) != 2 || got[1] != http.MethodHead {
+		t.Fatalf("head check sent %v, want second request HEAD", got)
+	}
+}
+
+func TestHeadDownStatusStillDown(t *testing.T) {
+	// Same verdict rules as GET: a 405 answer to HEAD is DOWN.
+	srv, methods := methodServer(t, http.StatusMethodNotAllowed, http.StatusOK, 0)
+	results := checkAllWithRetries([]string{srv.URL}, 2*time.Second, 4, 0, time.Millisecond, true)
+	if results[0].Up || !strings.Contains(results[0].Status, "405") {
+		t.Errorf("405 on HEAD should be down, got %+v", results[0])
+	}
+	if got := methods(); len(got) != 1 || got[0] != http.MethodHead {
+		t.Errorf("server saw %v, want [HEAD]", got)
+	}
+}
+
+func TestRunHeadFlag(t *testing.T) {
+	srv, methods := methodServer(t, http.StatusOK, http.StatusUnauthorized, 0)
+
+	// Flag before the target, after the target (reorderArgs), and
+	// explicit =true all send HEAD and exit 0.
+	for _, args := range [][]string{
+		{"--head", srv.URL},
+		{srv.URL, "--head"},
+		{"--head=true", srv.URL},
+	} {
+		var out, errBuf bytes.Buffer
+		if code := run(args, &out, &errBuf); code != 0 {
+			t.Errorf("run(%v) = %d, want 0 (stdout: %s, stderr: %s)",
+				args, code, out.String(), errBuf.String())
+		}
+	}
+	for _, m := range methods() {
+		if m != http.MethodHead {
+			t.Errorf("server saw %s, want only HEAD requests", m)
+		}
+	}
+
+	// --head=false is the plain GET default: 401, exit 1.
+	var out, errBuf bytes.Buffer
+	if code := run([]string{"--head=false", srv.URL}, &out, &errBuf); code != 1 {
+		t.Errorf("--head=false exit = %d, want 1 (GET 401 is down)", code)
+	}
+	if got := methods(); got[len(got)-1] != http.MethodGet {
+		t.Errorf("--head=false sent %s, want GET", got[len(got)-1])
+	}
+
+	// A non-boolean value is a clean usage error, like other flags.
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"--head=banana", srv.URL}, &out, &errBuf); code != 2 {
+		t.Errorf("--head=banana exit = %d, want usage error 2", code)
+	}
+}
+
+func TestRunHeadFlagJSONAndTCPUnaffected(t *testing.T) {
+	srv, _ := methodServer(t, http.StatusOK, http.StatusUnauthorized, 0)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			conn.Close()
+		}
+	}()
+
+	// JSON reporting is unchanged, and the TCP target in the same
+	// run is checked as TCP, not affected by --head.
+	var out, errBuf bytes.Buffer
+	code := run([]string{"--head", "--format", "json", srv.URL, ln.Addr().String()}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0 (stderr: %s, stdout: %s)", code, errBuf.String(), out.String())
+	}
+	var payload struct {
+		Up      int `json:"up"`
+		Total   int `json:"total"`
+		Results []struct {
+			Kind      string  `json:"kind"`
+			Up        bool    `json:"up"`
+			Status    string  `json:"status"`
+			LatencyMS float64 `json:"latency_ms"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &payload); err != nil {
+		t.Fatalf("stdout is not JSON: %v\n%s", err, out.String())
+	}
+	if payload.Up != 2 || payload.Total != 2 {
+		t.Errorf("up/total = %d/%d, want 2/2", payload.Up, payload.Total)
+	}
+	if payload.Results[0].Kind != "http" || !payload.Results[0].Up ||
+		!strings.Contains(payload.Results[0].Status, "200") {
+		t.Errorf("HTTP result wrong: %+v", payload.Results[0])
+	}
+	if payload.Results[1].Kind != "tcp" || !payload.Results[1].Up ||
+		payload.Results[1].Status != "connected" {
+		t.Errorf("TCP result wrong: %+v", payload.Results[1])
+	}
+}
+
+func TestRunHelpDocumentsHeadFlag(t *testing.T) {
+	var out, errBuf bytes.Buffer
+	if code := run([]string{"--help"}, &out, &errBuf); code != 0 {
+		t.Fatalf("--help exit = %d, want 0", code)
+	}
+	if !strings.Contains(errBuf.String(), "-head") ||
+		!strings.Contains(errBuf.String(), "HEAD instead of GET") {
+		t.Errorf("--help does not document --head:\n%s", errBuf.String())
 	}
 }

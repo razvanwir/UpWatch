@@ -34,7 +34,7 @@ import (
 	"unicode/utf8"
 )
 
-const version = "0.2.1"
+const version = "0.3.0"
 
 // maxRetries caps --retries so a typo cannot turn one check round
 // into an unbounded hammering of a target that is already down.
@@ -89,11 +89,17 @@ func classify(target string) (kind string, err error) {
 	return "", fmt.Errorf("cannot parse target %q: use https://host or host:port", target)
 }
 
-// checkHTTP performs a GET request and reports status, latency and,
-// for HTTPS, how many days remain on the TLS certificate.
-func checkHTTP(ctx context.Context, client *http.Client, target string) Result {
+// checkHTTP performs a GET request (HEAD when head is set, for
+// services that only answer HEAD or reject GET) and reports status,
+// latency and, for HTTPS, how many days remain on the TLS
+// certificate.
+func checkHTTP(ctx context.Context, client *http.Client, target string, head bool) Result {
 	res := Result{Target: target, Kind: "http"}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	method := http.MethodGet
+	if head {
+		method = http.MethodHead
+	}
+	req, err := http.NewRequestWithContext(ctx, method, target, nil)
 	if err != nil {
 		res.Error = err.Error()
 		return res
@@ -108,7 +114,11 @@ func checkHTTP(ctx context.Context, client *http.Client, target string) Result {
 		return res
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 256<<10))
+	if !head {
+		// Drain (bounded) so the connection can be reused. A HEAD
+		// response has no body, so there is nothing to drain.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 256<<10))
+	}
 
 	res.Status = resp.Status
 	res.Up = resp.StatusCode >= 200 && resp.StatusCode < 400
@@ -188,7 +198,7 @@ func httpTransport() *http.Transport {
 // checkAll checks every target concurrently with a bounded worker pool
 // and returns results in the original target order.
 func checkAll(targets []string, timeout time.Duration, workers int) []Result {
-	return checkAllWithRetries(targets, timeout, workers, 0, retryDelay)
+	return checkAllWithRetries(targets, timeout, workers, 0, retryDelay, false)
 }
 
 // checkAllWithRetries is checkAll plus retries: a target that comes
@@ -197,7 +207,8 @@ func checkAll(targets []string, timeout time.Duration, workers int) []Result {
 // Each attempt gets its own fresh timeout. Unparseable targets are
 // not retried — they will not become parseable. A negative retries
 // behaves as 0; the flag layer enforces the 0..maxRetries range.
-func checkAllWithRetries(targets []string, timeout time.Duration, workers, retries int, delay time.Duration) []Result {
+// head switches HTTP(S) checks to HEAD; TCP targets are unaffected.
+func checkAllWithRetries(targets []string, timeout time.Duration, workers, retries int, delay time.Duration, head bool) []Result {
 	if retries < 0 {
 		retries = 0
 	}
@@ -232,7 +243,7 @@ func checkAllWithRetries(targets []string, timeout time.Duration, workers, retri
 			for attempt := 0; ; attempt++ {
 				ctx, cancel := context.WithTimeout(context.Background(), timeout)
 				if kind == "http" {
-					results[i] = checkHTTP(ctx, client, target)
+					results[i] = checkHTTP(ctx, client, target, head)
 				} else {
 					results[i] = checkTCP(ctx, dialer, target)
 				}
@@ -539,6 +550,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	timeout := fs.Duration("timeout", 5*time.Second, "per-target timeout")
 	workers := fs.Int("workers", 16, "max concurrent checks")
 	retries := fs.Int("retries", 0, "re-check a DOWN target this many times before the verdict (0-10)")
+	head := fs.Bool("head", false, "use HEAD instead of GET for HTTP(S) checks (TCP targets unaffected)")
 	format := fs.String("format", "text", "output format: text or json")
 	watch := fs.Duration("watch", 0, "repeat checks at this interval (e.g. 30s)")
 	count := fs.Int("count", 0, "with --watch: stop after N rounds (0 = forever)")
@@ -648,7 +660,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 				}
 			}
 		}
-		results := checkAllWithRetries(targets, *timeout, *workers, *retries, retryDelay)
+		results := checkAllWithRetries(targets, *timeout, *workers, *retries, retryDelay, *head)
 		if *slowest {
 			results = sortByLatency(results)
 		}
